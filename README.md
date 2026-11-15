@@ -42,13 +42,36 @@ Without a key the rest of the dashboard works normally, and the Ask AI tab still
 
 ## Project structure
 
+```
+app.py                  entry point - run this file with Streamlit
+src/
+  pcap_analyzer.py      capture parsing
+  ai_assistant.py       AI questions and answer verification
+  dashboard.py          Streamlit user interface
+tests/                  synthetic capture generator and unit tests
+samples/                capture files (put your own recordings here)
+```
+
 | File | Purpose |
 |---|---|
-| `pcap_analyzer.py` | Reads the capture with Scapy, reassembles TCP streams (reorders out-of-order segments and ignores retransmissions), parses HTTP/1.x, matches requests to responses, and extracts TLS SNI and DNS |
-| `ai_assistant.py` | Builds a JSON context from the extracted data, sends it to the chosen provider (Claude, OpenAI or Gemini) with the same structured answer schema (answer, evidence, confidence), and verifies the evidence against the capture |
-| `app.py` | Streamlit user interface |
+| `app.py` | Thin entry point: calls `main()` of `src/dashboard.py` |
+| `src/pcap_analyzer.py` | Reads the capture with Scapy, reassembles TCP streams (reorders out-of-order segments and ignores retransmissions), parses HTTP/1.x, matches requests to responses, and extracts TLS SNI and DNS |
+| `src/ai_assistant.py` | Builds a JSON context from the extracted data, sends it to the chosen provider (Claude, OpenAI or Gemini) with the same structured answer schema (answer, evidence, confidence), and verifies the evidence against the capture |
+| `src/dashboard.py` | Streamlit user interface, one `render_*` function per tab |
 | `tests/make_test_pcap.py` | Generates a **synthetic** test capture whose answers are known in advance |
-| `samples/` | Capture files (put your own recordings here) |
+| `tests/test_*.py` | Unit tests that check the analyzer and the evidence verification against those known answers |
+
+## Tests
+
+```bash
+python -m unittest
+```
+
+The tests need no API key and no network access. To regenerate the synthetic sample capture:
+
+```bash
+python -m tests.make_test_pcap samples/synthetic_test.pcap
+```
 
 ## Tabs (mapped to the assignment sections)
 

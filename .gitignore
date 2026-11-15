@@ -12,3 +12,6 @@ __pycache__/
 *.pdf
 .streamlit/secrets.toml
 .env
+
+# Personal notes (not part of the submission repo)
+הסבר על הקוד.md
