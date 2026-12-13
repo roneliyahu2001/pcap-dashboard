@@ -14,7 +14,16 @@ import unittest
 
 from scapy.all import wrpcap
 
-from src.pcap_analyzer import CaptureAnalysis, analyze_pcap, decode_body, transaction_row
+from src.pcap_analyzer import (
+    CaptureAnalysis,
+    analyze_pcap,
+    clean_ascii,
+    decode_body,
+    describe_tls_payload,
+    format_hex_dump,
+    is_probably_binary,
+    transaction_row,
+)
 from tests.make_test_pcap import CLIENT, SERVER, build_packets
 
 
@@ -118,6 +127,60 @@ class HttpTransactionsTest(unittest.TestCase):
         self.assertEqual((row["method"], row["host"], row["uri"], row["status"]),
                          ("GET", "httpbin.org", "/forms/post", 200))
         self.assertEqual((row["request_frame"], row["response_frame"], row["response_segments"]), (6, 10, 3))
+        self.assertEqual((row["src_ip"], row["src_port"], row["dst_ip"], row["dst_port"]),
+                         (CLIENT, 51000, SERVER, 80))
+
+
+class PacketDetailsAndStreamHelpersTest(unittest.TestCase):
+    """Per-packet layer inspection and anti-gibberish stream helpers."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.analysis = analyze_synthetic_capture()
+
+    def test_every_packet_has_full_details(self):
+        for frame_no in range(1, self.analysis.packet_count + 1):
+            detail = self.analysis.frame_details(frame_no)
+            self.assertIsNotNone(detail)
+            self.assertEqual(detail["frame"], frame_no)
+            self.assertTrue(detail["layers"])
+            self.assertTrue(detail["raw_bytes"])
+
+    def test_dns_packet_layers(self):
+        detail = self.analysis.frame_details(1)
+        layer_names = [ly["name"] for ly in detail["layers"]]
+        self.assertTrue(any("Ethernet II" in n for n in layer_names))
+        self.assertTrue(any("Internet Protocol Version 4" in n for n in layer_names))
+        self.assertTrue(any("User Datagram Protocol" in n for n in layer_names))
+        self.assertTrue(any("Domain Name System" in n for n in layer_names))
+
+    def test_http_and_retransmission_packet_details(self):
+        # Frame 7 is the first segment of the 3-segment HTTP 200 OK response
+        detail_7 = self.analysis.frame_details(7)
+        self.assertIsNotNone(detail_7["http_info"])
+        self.assertEqual(detail_7["http_info"]["tx_id"], 1)
+        self.assertEqual(detail_7["http_info"]["role"], "Response")
+
+        # Frame 9 is a TCP retransmission of Frame 8
+        detail_9 = self.analysis.frame_details(9)
+        tcp_layer = next(ly for ly in detail_9["layers"] if "Transmission Control Protocol" in ly["name"])
+        self.assertIn("Retransmission", tcp_layer["fields"].get("TCP Analysis Flag", ""))
+
+    def test_tls_packet_details_and_description(self):
+        detail_19 = self.analysis.frame_details(19)
+        tls_recs = describe_tls_payload(detail_19["payload_bytes"])
+        self.assertEqual(len(tls_recs), 1)
+        self.assertIn("ClientHello", tls_recs[0]["summary"])
+        self.assertIn("www.google.com", tls_recs[0]["summary"])
+
+    def test_binary_detection_and_clean_ascii_no_gibberish(self):
+        binary_data = b"\x17\x03\x03\x00\x20" + b"\xaa\xff\x00\x81" * 8
+        self.assertTrue(is_probably_binary(binary_data))
+        self.assertFalse(is_probably_binary(b"GET /forms/post HTTP/1.1\r\nHost: httpbin.org\r\n\r\n"))
+        ascii_view = clean_ascii(binary_data)
+        self.assertNotIn("\ufffd", ascii_view)
+        hex_view = format_hex_dump(binary_data)
+        self.assertIn("0000", hex_view)
 
 
 if __name__ == "__main__":

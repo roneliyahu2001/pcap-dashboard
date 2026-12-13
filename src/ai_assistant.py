@@ -34,7 +34,9 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
-from .pcap_analyzer import CaptureAnalysis, HttpTransaction, decode_body, fmt_time, transaction_row
+from urllib.parse import parse_qsl, urlsplit
+
+from .pcap_analyzer import CaptureAnalysis, HttpTransaction, decode_body, fmt_time, is_probably_binary, transaction_row
 
 # --------------------------------------------------------------------------
 # Configuration
@@ -43,10 +45,39 @@ from .pcap_analyzer import CaptureAnalysis, HttpTransaction, decode_body, fmt_ti
 # Supported AI providers: default model + the environment variable each SDK reads its key from.
 # The model can be changed in the dashboard sidebar.
 PROVIDERS = {
-    "Claude": {"default_model": "claude-opus-5-5", "env_var": "ANTHROPIC_API_KEY"},
-    "OpenAI": {"default_model": "gpt-5", "env_var": "OPENAI_API_KEY"},
-    "Google Gemini": {"default_model": "gemini-3.5-flash", "env_var": "GEMINI_API_KEY"},
+    "Claude": {"default_model": "claude-sonnet-4-5", "env_var": "ANTHROPIC_API_KEY"},
+    "OpenAI": {"default_model": "gpt-4.1-mini", "env_var": "OPENAI_API_KEY"},
+    "Google Gemini": {"default_model": "gemini-2.5-flash", "env_var": "GEMINI_API_KEY"},
 }
+
+# Fallback chains used automatically when a chosen model is overloaded (503/529),
+# rate-limited (429), or not available on the user's tier (404).
+GEMINI_FALLBACK_MODELS = (
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-pro",
+    "gemini-flash-latest",
+)
+OPENAI_FALLBACK_MODELS = (
+    "gpt-4.1-mini",
+    "gpt-4o-mini",
+    "gpt-4.1",
+    "gpt-4o",
+    "gpt-5-mini",
+    "gpt-5",
+)
+CLAUDE_FALLBACK_MODELS = (
+    "claude-sonnet-4-5",
+    "claude-3-7-sonnet-latest",
+    "claude-3-5-sonnet-latest",
+    "claude-3-5-haiku-latest",
+    "claude-opus-4-1",
+)
 TIMEOUT_S = 90                         # give up on a provider after this many seconds
 MAX_RETRIES = 1                        # automatic SDK retries on network errors
 MAX_OUTPUT_TOKENS = 16000              # upper bound for the length of an answer
@@ -103,7 +134,11 @@ ANSWER_SCHEMA = {
 # --------------------------------------------------------------------------
 
 def _preview(data: bytes) -> str:
-    """Short text preview of an HTTP body (bodies can be huge)."""
+    """Short text preview of an HTTP body (bodies can be huge; binary bodies are summarized cleanly)."""
+    if not data:
+        return ""
+    if is_probably_binary(data):
+        return f"[binary body, {len(data)} bytes]"
     text = data.decode("utf-8", "replace")
     return text[:MAX_BODY_PREVIEW] + ("…" if len(text) > MAX_BODY_PREVIEW else "")
 
@@ -142,6 +177,17 @@ def build_context(analysis: CaptureAnalysis, selected_stream: int | None = None)
         "http_transactions": [tx.tx_id for tx in analysis.transactions if tx.stream_id == s.stream_id],
     } for s in analysis.streams.values()]
 
+    packet_rows = [{
+        "frame": p["frame"],
+        "time": fmt_time(p["time"]),
+        "protocol": p["protocol"],
+        "src": f"{p['src']}:{p['sport']}" if p["sport"] is not None else p["src"],
+        "dst": f"{p['dst']}:{p['dport']}" if p["dport"] is not None else p["dst"],
+        "length": p["length"],
+        "stream": p["stream"],
+        "info": p["info"],
+    } for p in analysis.packets[:MAX_ROWS_PER_SECTION]]
+
     context = {
         "file": analysis.file_name,
         "summary": {
@@ -155,6 +201,7 @@ def build_context(analysis: CaptureAnalysis, selected_stream: int | None = None)
         "http_transactions": transactions,
         "truncated": len(analysis.transactions) > MAX_TRANSACTIONS_IN_CONTEXT,
         "tcp_streams": streams[:MAX_ROWS_PER_SECTION],
+        "packets": packet_rows,
         "dns": [{"frame": d["frame"], "time": fmt_time(d["time"]), "name": d["name"],
                  "response": d["is_response"], "answers": d["answers"]}
                 for d in analysis.dns_queries[:MAX_ROWS_PER_SECTION]],
@@ -196,7 +243,8 @@ def ask_ai(question: str, analysis: CaptureAnalysis, selected_stream: int | None
     result = ask(user_message, api_key, model)
     if "error" not in result:
         result["prompt_chars"] = len(user_message)
-    result["provider"] = f"{provider} ({model})"
+    used_model = result.pop("actual_model", model)
+    result["provider"] = f"{provider} ({used_model})"
     result["seconds"] = round(time.monotonic() - started, 1)
     return result
 
@@ -241,8 +289,13 @@ def list_models(provider: str, api_key: str | None) -> tuple[list[str], str | No
 
 def _parse_json_answer(text: str | None) -> dict:
     """All providers return the answer as JSON text that matches ANSWER_SCHEMA."""
+    if not text:
+        return {"error": "The model returned an empty answer."}
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", cleaned, flags=re.DOTALL).strip()
     try:
-        answer = json.loads(text)
+        answer = json.loads(cleaned)
     except (json.JSONDecodeError, TypeError):
         return {"error": "The model returned an unreadable answer.", "raw": text}
     if not isinstance(answer, dict):
@@ -251,140 +304,183 @@ def _parse_json_answer(text: str | None) -> dict:
 
 
 def _ask_claude(user_message: str, api_key: str | None, model: str) -> dict:
-    """Ask Claude (Anthropic Messages API) and return the parsed answer or {error}."""
+    """Ask Claude (Anthropic Messages API) with automatic fallback across Claude models."""
     try:
-        client = anthropic.Anthropic(api_key=api_key, timeout=TIMEOUT_S, max_retries=MAX_RETRIES)
-        response = client.beta.messages.create(
-            model=model,
-            max_tokens=MAX_OUTPUT_TOKENS,
-            system=SYSTEM_PROMPT,
-            messages=[{"role": "user", "content": user_message}],
-            # "low" effort = less thinking = a much faster answer; enough for questions over a small table.
-            # The json_schema format forces the reply to match ANSWER_SCHEMA (structured output).
-            output_config={"effort": "low",
-                           "format": {"type": "json_schema", "schema": ANSWER_SCHEMA}},
-            # If the model declines a request, let the API retry it on a fallback model.
-            betas=["server-side-fallback-2026-07-01"],
-            fallbacks="default",
-        )
-    except anthropic.AuthenticationError:
-        return {"error": "Invalid API key (set ANTHROPIC_API_KEY or paste it in the sidebar)."}
+        client = anthropic.Anthropic(api_key=api_key, timeout=30, max_retries=0)
     except TypeError:
-        # the SDK raises TypeError when no credentials were found at all
         return {"error": "No API key found - set ANTHROPIC_API_KEY or paste a key in the sidebar."}
-    except anthropic.RateLimitError:
-        return {"error": "Rate limit reached - wait a few seconds and try again."}
-    except anthropic.NotFoundError:
-        return {"error": f"Claude model '{model}' was not found - click 'Load available models' in the "
-                         f"sidebar and pick another one."}
-    except anthropic.APITimeoutError:
-        return {"error": f"Claude did not answer within {TIMEOUT_S} seconds - try again."}
-    except anthropic.APIStatusError as e:
-        return {"error": f"API error {e.status_code}: {e.message}"}
-    except anthropic.APIConnectionError:
-        return {"error": "Could not reach the Anthropic API (check the internet connection)."}
 
-    if response.stop_reason == "refusal":
-        return {"error": "The model declined to answer this question."}
-    if response.stop_reason == "max_tokens":
-        return {"error": "The answer was too long and got cut off - ask a narrower question."}
-    # the reply may contain several content blocks; the answer is the text block
-    text = next((block.text for block in response.content if block.type == "text"), "")
-    return _parse_json_answer(text)
+    candidates = [model] + [m for m in CLAUDE_FALLBACK_MODELS if m != model]
+    last_error = f"Claude model '{model}' was not available."
+    schema_instruction = (
+        f"{SYSTEM_PROMPT}\n\nRespond ONLY with a valid JSON object matching this schema:\n"
+        f"{json.dumps(ANSWER_SCHEMA)}"
+    )
+
+    for candidate in candidates:
+        try:
+            response = client.messages.create(
+                model=candidate,
+                max_tokens=MAX_OUTPUT_TOKENS,
+                system=schema_instruction,
+                messages=[{"role": "user", "content": user_message}],
+            )
+            if response.stop_reason == "refusal":
+                return {"error": "The model declined to answer this question."}
+            text = next((block.text for block in response.content if block.type == "text"), "")
+            parsed = _parse_json_answer(text)
+            if "error" not in parsed:
+                parsed["actual_model"] = candidate
+                if candidate != model:
+                    parsed["model_note"] = f"'{model}' was unavailable — answered with '{candidate}' instead."
+                return parsed
+            last_error = parsed["error"]
+        except anthropic.AuthenticationError:
+            return {"error": "Invalid API key (set ANTHROPIC_API_KEY or paste it in the sidebar)."}
+        except TypeError:
+            return {"error": "No API key found - set ANTHROPIC_API_KEY or paste a key in the sidebar."}
+        except anthropic.APIConnectionError:
+            return {"error": "Could not reach the Anthropic API (check the internet connection)."}
+        except anthropic.APITimeoutError:
+            last_error = f"Claude model '{candidate}' timed out."
+        except anthropic.APIStatusError as e:
+            last_error = f"API error {e.status_code} on '{candidate}': {e.message}"
+            if e.status_code in (401, 403):
+                return {"error": "Invalid or unauthorized Anthropic API key."}
+            continue
+    return {"error": last_error}
 
 
 def _ask_openai(user_message: str, api_key: str | None, model: str) -> dict:
-    """Ask an OpenAI chat model and return the parsed answer or {error}."""
+    """Ask an OpenAI chat model with automatic fallback across OpenAI models."""
     try:
-        client = openai.OpenAI(api_key=api_key, timeout=TIMEOUT_S, max_retries=MAX_RETRIES)
-        # reasoning models (gpt-5*, o*) accept an effort level: less thinking = faster
-        extra = {"reasoning_effort": "low"} if model.startswith(("gpt-5", "o")) else {}
-        response = client.chat.completions.create(
-            model=model,
-            **extra,
-            messages=[{"role": "system", "content": SYSTEM_PROMPT},
-                      {"role": "user", "content": user_message}],
-            # Structured output: the reply must match ANSWER_SCHEMA exactly.
-            response_format={"type": "json_schema",
-                             "json_schema": {"name": "pcap_answer", "schema": ANSWER_SCHEMA, "strict": True}},
-        )
-    except openai.AuthenticationError:
-        return {"error": "Invalid OpenAI API key."}
-    except openai.RateLimitError:
-        return {"error": "OpenAI rate limit / quota reached - check your billing or wait and retry."}
-    except openai.NotFoundError:
-        return {"error": f"OpenAI model '{model}' was not found - click 'Load available models' in the "
-                         f"sidebar and pick another one."}
-    except openai.APIStatusError as e:
-        return {"error": f"OpenAI API error {e.status_code}: {e.message}"}
-    except openai.APITimeoutError:
-        return {"error": f"OpenAI did not answer within {TIMEOUT_S} seconds - try again."}
-    except openai.APIConnectionError:
-        return {"error": "Could not reach the OpenAI API (check the internet connection)."}
+        client = openai.OpenAI(api_key=api_key, timeout=30, max_retries=0)
     except openai.OpenAIError:
-        # base class: raised by the client constructor when no key was found at all
         return {"error": "No OpenAI API key found - set OPENAI_API_KEY or paste a key in the sidebar."}
 
-    message = response.choices[0].message
-    if getattr(message, "refusal", None):
-        return {"error": f"The model declined to answer: {message.refusal}"}
-    return _parse_json_answer(message.content)
+    candidates = [model] + [m for m in OPENAI_FALLBACK_MODELS if m != model]
+    last_error = f"OpenAI model '{model}' was not available."
+
+    for candidate in candidates:
+        try:
+            extra = {"reasoning_effort": "low"} if candidate.startswith(("gpt-5", "o")) else {}
+            response = client.chat.completions.create(
+                model=candidate,
+                **extra,
+                messages=[{"role": "system", "content": SYSTEM_PROMPT},
+                          {"role": "user", "content": user_message}],
+                response_format={"type": "json_schema",
+                                 "json_schema": {"name": "pcap_answer", "schema": ANSWER_SCHEMA, "strict": True}},
+            )
+            message = response.choices[0].message
+            if getattr(message, "refusal", None):
+                return {"error": f"The model declined to answer: {message.refusal}"}
+            parsed = _parse_json_answer(message.content)
+            if "error" not in parsed:
+                parsed["actual_model"] = candidate
+                if candidate != model:
+                    parsed["model_note"] = f"'{model}' was unavailable — answered with '{candidate}' instead."
+                return parsed
+            last_error = parsed["error"]
+        except openai.AuthenticationError:
+            return {"error": "Invalid OpenAI API key."}
+        except openai.APIConnectionError:
+            return {"error": "Could not reach the OpenAI API (check the internet connection)."}
+        except openai.APITimeoutError:
+            last_error = f"OpenAI model '{candidate}' timed out."
+        except openai.APIStatusError as e:
+            last_error = f"OpenAI API error {e.status_code} on '{candidate}': {e.message}"
+            if e.status_code in (401,):
+                return {"error": "Invalid OpenAI API key."}
+            continue
+        except openai.OpenAIError as e:
+            last_error = f"OpenAI error: {e}"
+            break
+    return {"error": last_error}
 
 
-def _ask_gemini(user_message: str, api_key: str | None, model: str, retried: bool = False) -> dict:
+def _gemini_config(candidate: str, use_thinking: bool = True) -> genai_types.GenerateContentConfig:
+    """Build GenerateContentConfig tailored to the specific Gemini model version."""
+    kwargs: dict = {
+        "system_instruction": SYSTEM_PROMPT,
+        "response_mime_type": "application/json",
+        "response_json_schema": ANSWER_SCHEMA,
+    }
+    if use_thinking:
+        if candidate.startswith("gemini-3"):
+            kwargs["thinking_config"] = genai_types.ThinkingConfig(thinking_level="low")
+        elif candidate.startswith("gemini-2.5") and "pro" not in candidate:
+            kwargs["thinking_config"] = genai_types.ThinkingConfig(thinking_budget=0)
+    return genai_types.GenerateContentConfig(**kwargs)
+
+
+def _ask_gemini(user_message: str, api_key: str | None, model: str) -> dict:
     """
     Ask a Google Gemini model and return the parsed answer or {error}.
 
-    retried=True marks the second attempt after a "model not found" error,
-    so we never retry more than once.
+    If the selected model is overloaded (503/504), rate-limited (429), or retired (404),
+    automatically falls back across GEMINI_FALLBACK_MODELS without wasting time retrying
+    the same overloaded model.
     """
     try:
-        http_options = genai_types.HttpOptions(timeout=TIMEOUT_S * 1000)   # the SDK wants milliseconds
-        client = genai.Client(api_key=api_key, http_options=http_options)
-        response = client.models.generate_content(
-            model=model,
-            contents=user_message,
-            config=genai_types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT,
-                # less thinking = a much faster answer (Gemini 3 thinks a lot by default)
-                thinking_config=genai_types.ThinkingConfig(thinking_level="low"),
-                # Structured output: JSON that matches ANSWER_SCHEMA.
-                response_mime_type="application/json",
-                response_json_schema=ANSWER_SCHEMA,
-            ),
+        # attempts=1 stops the SDK from sleeping 7s on an overloaded 503 model before we switch models
+        http_options = genai_types.HttpOptions(
+            timeout=25_000,
+            retry_options=genai_types.HttpRetryOptions(attempts=1),
         )
+        client = genai.Client(api_key=api_key, http_options=http_options)
     except ValueError:
-        # raised by the client constructor when no key was found at all
         return {"error": "No Google API key found - set GEMINI_API_KEY or paste a key in the sidebar."}
-    except genai_errors.ClientError as e:   # 4xx: bad key, unknown model, quota
-        if e.code == 404:
-            # Google's 404 for a retired model names its replacement ("...use models/<name> for...").
-            # Retry once with that model instead of failing.
-            suggested = re.search(r"use models/([\w.\-]+)", str(e.message))
-            if suggested and not retried:
-                result = _ask_gemini(user_message, api_key, suggested.group(1), retried=True)
-                result["model_note"] = f"'{model}' is retired - answered with '{suggested.group(1)}' instead."
-                return result
-            return {"error": f"Gemini model '{model}' was not found - click 'Load available models' in the "
-                             f"sidebar and pick another one. (server said: {e.message})"}
-        if e.code == 429:
-            return {"error": "Gemini rate limit / quota reached - wait and retry."}
-        if "api key" in str(e.message).lower():
-            return {"error": "Invalid Google API key."}
-        return {"error": f"Gemini API error {e.code}: {e.message}"}
-    except genai_errors.APIError as e:      # 5xx and other API failures
-        if e.code in (503, 504):            # Google's servers are overloaded for this model
-            return {"error": f"Gemini model '{model}' is overloaded right now (error {e.code}). "
-                             f"Pick another model in the sidebar (gemini-3.5-flash is usually fast) or try again later."}
-        return {"error": f"Gemini API error {e.code}: {e.message}"}
-    except httpx2.TimeoutException:
-        return {"error": f"Gemini did not answer within {TIMEOUT_S} seconds - try again."}
-    except httpx2.HTTPError:
-        return {"error": "Could not reach the Gemini API (check the internet connection)."}
 
-    if not response.text:
-        return {"error": "Gemini returned an empty answer (it may have blocked the request)."}
-    return _parse_json_answer(response.text)
+    candidates = [model] + [m for m in GEMINI_FALLBACK_MODELS if m != model]
+    last_error = f"Gemini model '{model}' was not available."
+
+    for candidate in candidates:
+        for use_thinking in (True, False):
+            try:
+                response = client.models.generate_content(
+                    model=candidate,
+                    contents=user_message,
+                    config=_gemini_config(candidate, use_thinking=use_thinking),
+                )
+                if not response.text:
+                    last_error = f"Gemini model '{candidate}' returned an empty answer."
+                    break
+                parsed = _parse_json_answer(response.text)
+                if "error" not in parsed:
+                    parsed["actual_model"] = candidate
+                    if candidate != model:
+                        parsed["model_note"] = (
+                            f"'{model}' was overloaded or unavailable — automatically answered with '{candidate}'."
+                        )
+                    return parsed
+                last_error = parsed["error"]
+                break
+            except ValueError:
+                return {"error": "No Google API key found - set GEMINI_API_KEY or paste a key in the sidebar."}
+            except genai_errors.ClientError as e:
+                msg_lower = str(e.message).lower()
+                if "api_key_invalid" in msg_lower or "api key not valid" in msg_lower or e.code in (401, 403):
+                    return {"error": "Invalid Google API key — please check the key pasted in the sidebar."}
+                if e.code == 400 and use_thinking:
+                    # This model does not accept thinking_config -> retry same model once without it
+                    continue
+                if e.code == 404:
+                    suggested = re.search(r"use models/([\w.\-]+)", str(e.message))
+                    if suggested and suggested.group(1) not in candidates:
+                        candidates.append(suggested.group(1))
+                last_error = f"Gemini API error {e.code} on '{candidate}': {e.message}"
+                break
+            except genai_errors.APIError as e:
+                last_error = f"Gemini model '{candidate}' error {e.code}: {e.message}"
+                break
+            except httpx2.TimeoutException:
+                last_error = f"Gemini model '{candidate}' timed out."
+                break
+            except httpx2.HTTPError:
+                return {"error": "Could not reach the Gemini API (check the internet connection)."}
+
+    return {"error": last_error}
 
 
 # --------------------------------------------------------------------------
@@ -465,12 +561,61 @@ def _slowest_answer(txs: list[HttpTransaction]) -> dict:
             "frames": [t.request.last_frame, t.response.last_frame]}
 
 
+def _fastest_answer(txs: list[HttpTransaction]) -> dict:
+    """The transaction with the smallest response time."""
+    answered = [t for t in txs if t.response]
+    if not answered:
+        return {"answer": "No HTTP transaction with a response was found.", "frames": []}
+    t = min(answered, key=lambda tx: tx.response_time)
+    return {"answer": f"Fastest: tx {t.tx_id} {t.request.method} {_host(t)}{t.request.uri} "
+                      f"- {t.response_time * 1000:.1f} ms (status {t.response.status_code})",
+            "frames": [t.request.last_frame, t.response.last_frame]}
+
+
 def _status_codes_answer(txs: list[HttpTransaction]) -> dict:
     """How many times each status code was returned."""
     codes = Counter(t.response.status_code for t in txs if t.response and t.response.status_code)
     text = ", ".join(f"{code} ×{count}" for code, count in sorted(codes.items())) or "no responses"
     return {"answer": f"Status codes returned: {text}",
             "frames": [t.response.last_frame for t in txs if t.response]}
+
+
+def _parameters_answer(txs: list[HttpTransaction]) -> dict:
+    """Parameters sent in HTTP requests (query string or form/POST body)."""
+    lines = []
+    frames = []
+    for t in txs:
+        req = t.request
+        query_params = parse_qsl(urlsplit(req.uri).query)
+        body_params = []
+        if req.body and not is_probably_binary(req.body):
+            body_text = req.body.decode("utf-8", "replace")
+            if "application/x-www-form-urlencoded" in req.headers.get("content-type", "") or "=" in body_text:
+                body_params = parse_qsl(body_text)
+        if query_params or body_params:
+            frames.append(req.last_frame)
+            if query_params:
+                formatted = ", ".join(f"{k}={v}" for k, v in query_params)
+                lines.append(f"tx {t.tx_id} ({req.method} {req.uri}, frame {req.last_frame}) query params: {formatted}")
+            if body_params:
+                formatted = ", ".join(f"{k}={v}" for k, v in body_params)
+                lines.append(f"tx {t.tx_id} ({req.method} {req.uri}, frame {req.last_frame}) body/form params: {formatted}")
+    if not lines:
+        return {"answer": "No query or form parameters were found in the HTTP requests.", "frames": []}
+    return {"answer": "\n".join(lines), "frames": frames}
+
+
+def _segments_answer(txs: list[HttpTransaction]) -> dict:
+    """Which HTTP responses were assembled from multiple TCP segments."""
+    multi = [t for t in txs if t.response and len(t.response.frames) > 1]
+    if not multi:
+        return {"answer": "All HTTP responses arrived in a single TCP segment.",
+                "frames": [t.response.last_frame for t in txs if t.response]}
+    lines = [f"tx {t.tx_id} ({t.request.method} {t.request.uri} → {t.response.status_code}): "
+             f"{len(t.response.frames)} TCP segments in frames {t.response.frames}"
+             for t in multi]
+    frames = [f for t in multi for f in t.response.frames]
+    return {"answer": "Multi-segment HTTP responses:\n" + "\n".join(lines), "frames": frames}
 
 
 def _stream_answer(analysis: CaptureAnalysis, stream_id: int) -> dict:
@@ -485,7 +630,11 @@ def _stream_answer(analysis: CaptureAnalysis, stream_id: int) -> dict:
         lines.append(f"  tx {t.tx_id}: {t.request.method} {t.request.uri} → {status} "
                      f"(frames {t.request.last_frame}→{t.response.last_frame if t.response else '-'})")
     if not in_stream:
-        lines.append("  no HTTP in this stream (probably TLS/encrypted or other TCP)")
+        sni_in_stream = [h["sni"] for h in analysis.tls_hellos if h["stream"] == stream_id]
+        if sni_in_stream:
+            lines.append(f"  TLS / HTTPS encrypted stream (ClientHello SNI: {', '.join(sni_in_stream)})")
+        else:
+            lines.append("  no HTTP in this stream (probably TLS/encrypted or other TCP)")
     return {"answer": "\n".join(lines), "frames": [s.frames[0], s.frames[-1]]}
 
 
@@ -502,8 +651,17 @@ def local_answer(question: str, analysis: CaptureAnalysis, selected_stream: int 
     if _has_any(q, ("slow", "איטי", "longest", "הכי ארוך")):
         return _slowest_answer(txs)
 
+    if _has_any(q, ("fast", "מהיר", "shortest", "הכי קצר")):
+        return _fastest_answer(txs)
+
     if _has_any(q, ("status", "סטטוס", "קוד")):
         return _status_codes_answer(txs)
+
+    if _has_any(q, ("param", "form", "post", "פרמטר", "טופס")):
+        return _parameters_answer(txs)
+
+    if _has_any(q, ("segment", "מקטע")):
+        return _segments_answer(txs)
 
     # "How many requests were sent to <host>?" - look for a known host name inside the question.
     # Longer names are tried first so "api.example.com" wins over "example.com".
@@ -514,10 +672,25 @@ def local_answer(question: str, analysis: CaptureAnalysis, selected_stream: int 
         return {"answer": f"{len(matching)} HTTP requests were sent to {host_in_question}",
                 "frames": [t.request.last_frame for t in matching]}
 
-    if _has_any(q, ("stream", "סטרים", "זרם")) and selected_stream in analysis.streams:
+    if _has_any(q, ("stream", "סטרים", "זרם")) and not _has_any(q, ("how many", "כמה")) and selected_stream in analysis.streams:
         return _stream_answer(analysis, selected_stream)
 
-    if _has_any(q, ("how many request", "כמה בקשות")):
-        return {"answer": f"{len(txs)} HTTP requests in total",
-                "frames": [t.request.last_frame for t in txs]}
+    if _has_any(q, ("how many", "כמה", "count", "number")):
+        if "tcp" in q:
+            tcp_pkts = [p["frame"] for p in analysis.packets if p["stream"] is not None]
+            syn_pkts = [p["frame"] for p in analysis.packets if p["stream"] is not None and "[S]" in p["info"]]
+            return {
+                "answer": (f"{len(analysis.streams)} TCP streams (connections, SYN frames {syn_pkts}), "
+                           f"{len(tcp_pkts)} TCP packets in total, and {len(txs)} HTTP requests over TCP"),
+                "frames": syn_pkts or tcp_pkts,
+            }
+        if _has_any(q, ("stream", "סטרים", "זרם", "connection", "חיבור")):
+            first_frames = [s.frames[0] for s in analysis.streams.values() if s.frames]
+            return {"answer": f"{len(analysis.streams)} TCP streams in total", "frames": first_frames}
+        if _has_any(q, ("req", "בקש")):
+            return {"answer": f"{len(txs)} HTTP requests in total",
+                    "frames": [t.request.last_frame for t in txs]}
+        if _has_any(q, ("packet", "pkt", "frame", "חבילו", "פריימ")):
+            return {"answer": f"{analysis.packet_count} packets in total",
+                    "frames": [1, analysis.packet_count] if analysis.packet_count else []}
     return None

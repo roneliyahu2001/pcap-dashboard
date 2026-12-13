@@ -5,20 +5,25 @@ Everything the dashboard (and the AI) knows about the capture comes from
 this module. Raw packets are read with Scapy and all the analysis on top of
 them is done here:
 
-  * a per-frame table (frame number, time, addresses, ports, protocol, length)
-  * TCP stream reassembly, separately for each direction
-  * HTTP/1.x request / response parsing and request <-> response matching
-  * TLS ClientHello SNI extraction (shows what HTTPS still reveals)
+  * a per-frame summary table (frame number, time, addresses, ports, protocol, length)
+  * full per-packet layer & field inspection + raw hex/ASCII dump (Wireshark-style)
+  * TCP stream reassembly, separately for each direction (handles out-of-order & retransmissions)
+  * HTTP/1.x request / response parsing, body decompression and request <-> response matching
+  * TLS record inspection and ClientHello SNI extraction (shows what HTTPS still reveals)
   * DNS query / response extraction
 
 Frame numbers start at 1, exactly like in Wireshark, so every value shown in
 the dashboard can be checked against the original capture.
 
 Public API:
-    analyze_pcap(path)   -> CaptureAnalysis
-    transaction_row(tx)  -> flat dict for tables / AI context
-    decode_body(msg)     -> HTTP body with gzip / deflate removed
-    fmt_time(epoch)      -> human readable timestamp
+    analyze_pcap(path)          -> CaptureAnalysis
+    transaction_row(tx)         -> flat dict for tables / AI context
+    decode_body(msg)            -> HTTP body with gzip / deflate removed
+    fmt_time(epoch)             -> human readable timestamp
+    is_probably_binary(data)    -> True if bytes are binary/encrypted/compressed
+    clean_ascii(data)           -> strictly printable ASCII view (no gibberish)
+    format_hex_dump(data)       -> Wireshark-style Hex + ASCII dump
+    describe_tls_payload(data)  -> human-readable TLS record descriptions
 """
 
 from __future__ import annotations
@@ -28,7 +33,7 @@ import zlib
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from scapy.all import ARP, DNS, ICMP, IP, TCP, UDP, IPv6, PcapReader
+from scapy.all import ARP, DNS, ICMP, IP, TCP, UDP, Ether, IPv6, PcapReader
 
 # --------------------------------------------------------------------------
 # Constants
@@ -42,7 +47,7 @@ HEADER_TERMINATOR = b"\r\n\r\n"          # empty line that ends the HTTP headers
 
 TCP_FLAG_SYN = 0x02
 TCP_FLAG_ACK = 0x10
-SEQ_MODULO = 2 ** 32                     # TCP sequence numbers are 32 bit and wrap around
+SEQ_MODULO = 2 ** 32                     # TCP sequence numbers are 32-bit and wrap around
 
 TLS_CONTENT_TYPES = (20, 21, 22, 23)     # ChangeCipherSpec, Alert, Handshake, ApplicationData
 TLS_HANDSHAKE = 22                       # TLS record content type "Handshake"
@@ -55,6 +60,72 @@ ICMPV6_NEXT_HEADER = 58                  # value of the IPv6 "next header" field
 # Well-known UDP ports used to name the protocol of a datagram.
 PORT_MDNS, PORT_QUIC, PORT_SSDP = 5353, 443, 1900
 PORTS_DHCP = (67, 68)
+
+# Human-readable protocol lookup tables for the Packet Inspector.
+ETHER_TYPES = {0x0800: "IPv4", 0x0806: "ARP", 0x86DD: "IPv6"}
+IP_PROTOS = {1: "ICMP", 6: "TCP", 17: "UDP", 58: "ICMPv6"}
+ICMP_TYPES = {
+    0: "Echo Reply (Ping)",
+    3: "Destination Unreachable",
+    5: "Redirect",
+    8: "Echo Request (Ping)",
+    11: "Time Exceeded",
+}
+DNS_RCODES = {
+    0: "No Error (0)",
+    1: "Format Error (1)",
+    2: "Server Failure (2)",
+    3: "Non-Existent Domain / NXDOMAIN (3)",
+    4: "Not Implemented (4)",
+    5: "Query Refused (5)",
+}
+DNS_QTYPES = {
+    1: "A (IPv4 address)",
+    2: "NS (Name Server)",
+    5: "CNAME (Canonical Name)",
+    6: "SOA",
+    12: "PTR (Pointer)",
+    15: "MX (Mail Exchange)",
+    16: "TXT",
+    28: "AAAA (IPv6 address)",
+    33: "SRV",
+    65: "HTTPS",
+}
+TLS_CONTENT_NAMES = {
+    20: "ChangeCipherSpec (20)",
+    21: "Alert (21)",
+    22: "Handshake (22)",
+    23: "Application Data (23)",
+}
+TLS_VERSIONS = {
+    (3, 0): "SSL 3.0 (0x0300)",
+    (3, 1): "TLS 1.0 (0x0301)",
+    (3, 2): "TLS 1.1 (0x0302)",
+    (3, 3): "TLS 1.2 / 1.3 (0x0303)",
+}
+TLS_HANDSHAKE_NAMES = {
+    1: "ClientHello",
+    2: "ServerHello",
+    4: "NewSessionTicket",
+    8: "EncryptedExtensions",
+    11: "Certificate",
+    12: "ServerKeyExchange",
+    13: "CertificateRequest",
+    14: "ServerHelloDone",
+    15: "CertificateVerify",
+    16: "ClientKeyExchange",
+    20: "Finished",
+}
+TCP_FLAG_NAMES = (
+    (0x01, "FIN"),
+    (0x02, "SYN"),
+    (0x04, "RST"),
+    (0x08, "PSH"),
+    (0x10, "ACK"),
+    (0x20, "URG"),
+    (0x40, "ECE"),
+    (0x80, "CWR"),
+)
 
 
 # --------------------------------------------------------------------------
@@ -124,6 +195,8 @@ class TcpStream:
     total_bytes: int = 0             # sum of frame lengths (headers included)
     start_time: float = 0.0
     end_time: float = 0.0
+    client_isn: int | None = None    # initial sequence number of client->server
+    server_isn: int | None = None    # initial sequence number of server->client
 
 
 @dataclass
@@ -135,6 +208,7 @@ class CaptureAnalysis:
     transactions: list[HttpTransaction]
     tls_hellos: list[dict]           # one entry per TLS ClientHello that carried an SNI
     dns_queries: list[dict]          # DNS queries and responses
+    packet_details: dict[int, dict] = field(default_factory=dict)  # frame_no -> full layer details
 
     @property
     def packet_count(self) -> int:
@@ -158,10 +232,117 @@ class CaptureAnalysis:
         return self.end_time - self.start_time
 
     def frame(self, number: int) -> dict | None:
-        """Return the packet record for a Wireshark frame number (1-based)."""
+        """Return the summary packet record for a Wireshark frame number (1-based)."""
         if 1 <= number <= len(self.packets):
             return self.packets[number - 1]
         return None
+
+    def frame_details(self, number: int) -> dict | None:
+        """Return the full layer-by-layer inspection details for a frame number (1-based)."""
+        return self.packet_details.get(number)
+
+
+# --------------------------------------------------------------------------
+# Binary / Hex / Text formatting helpers (prevent gibberish in UI)
+# --------------------------------------------------------------------------
+
+def is_probably_binary(data: bytes) -> bool:
+    """
+    Return True if `data` looks like binary / encrypted / compressed bytes
+    rather than human-readable text (UTF-8 or ASCII).
+    """
+    if not data:
+        return False
+    sample = data[:2048]
+    if b"\x00" in sample:
+        return True
+    try:
+        text = sample.decode("utf-8")
+        # Valid UTF-8: check that it doesn't contain lots of raw control characters.
+        ctrl = sum(1 for ch in text if (ord(ch) < 32 and ch not in "\r\n\t") or (0x7F <= ord(ch) <= 0x9F))
+        if ctrl / max(len(text), 1) < 0.02:
+            return False
+    except UnicodeDecodeError:
+        pass
+    printable_ascii = sum(1 for b in sample if 32 <= b <= 126 or b in (9, 10, 13))
+    return (printable_ascii / len(sample)) < 0.80
+
+
+def clean_ascii(data: bytes, max_chars: int | None = None) -> str:
+    """
+    Convert bytes to strictly printable ASCII (0x20..0x7E plus tab/CR/LF),
+    replacing every non-ASCII or control byte with '.'.
+
+    Unlike `data.decode('utf-8', 'replace')`, this never emits '\\ufffd' (replacement
+    diamond) or random multi-byte Unicode characters on binary data.
+    """
+    view = data[:max_chars] if max_chars is not None else data
+    out = "".join(chr(b) if (32 <= b <= 126 or b in (9, 10, 13)) else "." for b in view)
+    if max_chars is not None and len(data) > max_chars:
+        out += f"\n... ({len(data) - max_chars} more bytes)"
+    return out
+
+
+def format_hex_dump(data: bytes, max_bytes: int = 2048) -> str:
+    """
+    Format raw bytes as a classic Wireshark Hex + ASCII dump (16 bytes per row):
+        0000  47 45 54 20 2f 66 6f 72  6d 73 2f 70 6f 73 74 20   GET /forms/post
+    """
+    if not data:
+        return "(empty)"
+    view = data[:max_bytes]
+    lines = []
+    for offset in range(0, len(view), 16):
+        chunk = view[offset:offset + 16]
+        left_hex = " ".join(f"{b:02x}" for b in chunk[:8])
+        right_hex = " ".join(f"{b:02x}" for b in chunk[8:])
+        hex_col = f"{left_hex:<23}  {right_hex:<23}" if right_hex else f"{left_hex:<48}"
+        ascii_col = "".join(chr(b) if 32 <= b <= 126 else "." for b in chunk)
+        lines.append(f"{offset:04x}  {hex_col}   {ascii_col}")
+    if len(data) > max_bytes:
+        lines.append(f"... ({len(data) - max_bytes} more bytes not shown; total {len(data)} bytes)")
+    return "\n".join(lines)
+
+
+def describe_tls_payload(payload: bytes) -> list[dict]:
+    """
+    Parse TLS record headers inside a TCP payload and return a list of
+    human-readable record descriptions.
+    """
+    records = []
+    pos = 0
+    while pos + 5 <= len(payload):
+        content_type = payload[pos]
+        major, minor = payload[pos + 1], payload[pos + 2]
+        rec_len = int.from_bytes(payload[pos + 3:pos + 5], "big")
+        if content_type not in TLS_CONTENT_TYPES or major != 3 or rec_len > 16640:
+            break
+        body = payload[pos + 5:pos + 5 + rec_len]
+        type_name = TLS_CONTENT_NAMES.get(content_type, f"Type {content_type}")
+        ver_name = TLS_VERSIONS.get((major, minor), f"0x{major:02x}{minor:02x}")
+        summary = f"{ver_name} — {type_name} ({rec_len} bytes)"
+
+        if content_type == TLS_HANDSHAKE and len(body) >= 4:
+            hs_type = body[0]
+            hs_len = int.from_bytes(body[1:4], "big")
+            if hs_type in TLS_HANDSHAKE_NAMES and hs_len <= len(body):
+                hs_name = TLS_HANDSHAKE_NAMES[hs_type]
+                sni = _parse_sni(payload[pos:pos + 5 + rec_len]) if hs_type == TLS_CLIENT_HELLO else None
+                sni_note = f", SNI={sni}" if sni else ""
+                summary = f"{ver_name} Handshake: {hs_name}{sni_note} ({rec_len} bytes)"
+            else:
+                summary = f"{ver_name} Handshake: Encrypted Handshake Message ({rec_len} bytes)"
+        elif content_type == 23:
+            summary = f"{ver_name} Application Data: Encrypted payload ({rec_len} bytes)"
+
+        records.append({
+            "content_type": type_name,
+            "version": ver_name,
+            "length": rec_len,
+            "summary": summary,
+        })
+        pos += 5 + rec_len
+    return records
 
 
 # --------------------------------------------------------------------------
@@ -171,6 +352,12 @@ class CaptureAnalysis:
 def _looks_like_tls(payload: bytes) -> bool:
     """TLS records start with a content type (20-23) followed by version 0x03 0x0X."""
     return len(payload) >= 3 and payload[0] in TLS_CONTENT_TYPES and payload[1] == 3
+
+
+def _describe_tcp_flags(flags: int) -> str:
+    """Return comma-separated names of set TCP flags, e.g. 'PSH, ACK'."""
+    names = [name for bit, name in TCP_FLAG_NAMES if flags & bit]
+    return ", ".join(names) if names else "None"
 
 
 def _classify(pkt, payload: bytes, sport: int | None, dport: int | None) -> str:
@@ -242,6 +429,223 @@ def _packet_record(frame_no: int, pkt) -> tuple[dict, object | None, bytes]:
     return record, tcp, payload
 
 
+def _extract_packet_detail(frame_no: int, pkt, record: dict, tcp, tcp_payload: bytes,
+                           prev_time: float | None, start_time: float) -> dict:
+    """
+    Extract full Wireshark-style layer-by-layer details and raw bytes for one packet.
+    This powers the interactive Packet Details Inspector in the Packets tab.
+    """
+    capture_time = record["time"]
+    relative_time = capture_time - start_time
+    delta_time = (capture_time - prev_time) if prev_time is not None else 0.0
+
+    frame_info = {
+        "Frame Number": frame_no,
+        "Arrival Time": fmt_time(capture_time),
+        "Epoch Timestamp": f"{capture_time:.6f}",
+        "Time Since First Frame": f"{relative_time:.6f} seconds",
+        "Time Delta from Previous Frame": f"{delta_time:.6f} seconds",
+        "Frame Length": f"{record['length']} bytes ({record['length'] * 8} bits)",
+        "Protocol": record["protocol"],
+        "Info": record["info"],
+    }
+
+    layers: list[dict] = []
+
+    # ---- Layer 2: Ethernet II ------------------------------------------
+    eth = pkt.getlayer(Ether)
+    if eth is not None:
+        etype = int(eth.type) if eth.type is not None else 0
+        etype_name = ETHER_TYPES.get(etype, "Other")
+        layers.append({
+            "name": f"Ethernet II, Src: {eth.src}, Dst: {eth.dst}",
+            "fields": {
+                "Destination MAC": str(eth.dst),
+                "Source MAC": str(eth.src),
+                "EtherType": f"0x{etype:04x} ({etype_name})",
+            },
+        })
+
+    # ---- Layer 2.5: ARP ------------------------------------------------
+    arp = pkt.getlayer(ARP)
+    if arp is not None:
+        op = int(arp.op) if arp.op is not None else 0
+        op_name = "Request (who-has)" if op == 1 else "Reply (is-at)" if op == 2 else str(op)
+        layers.append({
+            "name": f"Address Resolution Protocol ({op_name})",
+            "fields": {
+                "Hardware Type": str(arp.hwtype),
+                "Protocol Type": f"0x{int(arp.ptype or 0):04x}",
+                "Hardware Size": str(arp.hwlen),
+                "Protocol Size": str(arp.plen),
+                "Opcode": f"{op} ({op_name})",
+                "Sender MAC Address": str(arp.hwsrc),
+                "Sender IP Address": str(arp.psrc),
+                "Target MAC Address": str(arp.hwdst),
+                "Target IP Address": str(arp.pdst),
+            },
+        })
+
+    # ---- Layer 3: IPv4 / IPv6 ------------------------------------------
+    ipv4 = pkt.getlayer(IP)
+    if ipv4 is not None:
+        proto_num = int(ipv4.proto) if ipv4.proto is not None else 0
+        proto_name = IP_PROTOS.get(proto_num, "Other")
+        ihl_bytes = (int(ipv4.ihl) * 4) if ipv4.ihl else 20
+        layers.append({
+            "name": f"Internet Protocol Version 4, Src: {ipv4.src}, Dst: {ipv4.dst}",
+            "fields": {
+                "Version": "4",
+                "Header Length (IHL)": f"{ihl_bytes} bytes ({ipv4.ihl or 5})",
+                "Differentiated Services (TOS)": f"0x{int(ipv4.tos or 0):02x}",
+                "Total Length": f"{ipv4.len} bytes",
+                "Identification": f"0x{int(ipv4.id or 0):04x} ({ipv4.id})",
+                "Flags": str(ipv4.flags) or "None",
+                "Fragment Offset": str(ipv4.frag),
+                "Time to Live (TTL)": str(ipv4.ttl),
+                "Protocol": f"{proto_num} ({proto_name})",
+                "Header Checksum": f"0x{int(ipv4.chksum):04x}" if ipv4.chksum is not None else "N/A",
+                "Source Address": str(ipv4.src),
+                "Destination Address": str(ipv4.dst),
+            },
+        })
+
+    ipv6 = pkt.getlayer(IPv6)
+    if ipv6 is not None:
+        nh = int(ipv6.nh) if ipv6.nh is not None else 0
+        layers.append({
+            "name": f"Internet Protocol Version 6, Src: {ipv6.src}, Dst: {ipv6.dst}",
+            "fields": {
+                "Version": "6",
+                "Traffic Class": f"0x{int(ipv6.tc or 0):02x}",
+                "Flow Label": f"0x{int(ipv6.fl or 0):05x}",
+                "Payload Length": f"{ipv6.plen} bytes",
+                "Next Header": f"{nh} ({IP_PROTOS.get(nh, 'Other')})",
+                "Hop Limit": str(ipv6.hlim),
+                "Source Address": str(ipv6.src),
+                "Destination Address": str(ipv6.dst),
+            },
+        })
+
+    # ---- Layer 4: ICMP / TCP / UDP -------------------------------------
+    icmp = pkt.getlayer(ICMP)
+    if icmp is not None:
+        icmp_type = int(icmp.type) if icmp.type is not None else 0
+        layers.append({
+            "name": f"Internet Control Message Protocol ({ICMP_TYPES.get(icmp_type, f'Type {icmp_type}')})",
+            "fields": {
+                "Type": f"{icmp_type} ({ICMP_TYPES.get(icmp_type, 'Other')})",
+                "Code": str(icmp.code),
+                "Checksum": f"0x{int(icmp.chksum):04x}" if icmp.chksum is not None else "N/A",
+                "Identifier": str(getattr(icmp, "id", "")),
+                "Sequence Number": str(getattr(icmp, "seq", "")),
+            },
+        })
+
+    app_payload = b""
+    if tcp is not None:
+        app_payload = tcp_payload
+        flags_int = int(tcp.flags)
+        hdr_len = (int(tcp.dataofs) * 4) if tcp.dataofs else 20
+        options_str = ", ".join(f"{k}={v}" for k, v in (tcp.options or [])) or "None"
+        layers.append({
+            "name": f"Transmission Control Protocol, Src Port: {tcp.sport}, Dst Port: {tcp.dport}, Len: {len(tcp_payload)}",
+            "fields": {
+                "Source Port": str(tcp.sport),
+                "Destination Port": str(tcp.dport),
+                "TCP Stream Index": str(record["stream"]),
+                "Sequence Number (raw)": str(tcp.seq),
+                "Acknowledgment Number (raw)": str(tcp.ack),
+                "Header Length": f"{hdr_len} bytes ({tcp.dataofs or 5})",
+                "Flags": f"{tcp.flags} (0x{flags_int:02x}) — {_describe_tcp_flags(flags_int)}",
+                "Window Size": str(tcp.window),
+                "Checksum": f"0x{int(tcp.chksum):04x}" if tcp.chksum is not None else "N/A",
+                "Urgent Pointer": str(tcp.urgptr),
+                "TCP Options": options_str,
+                "TCP Payload Length": f"{len(tcp_payload)} bytes",
+            },
+        })
+
+    udp = pkt.getlayer(UDP)
+    if udp is not None:
+        udp_payload = bytes(udp.payload)
+        app_payload = udp_payload
+        layers.append({
+            "name": f"User Datagram Protocol, Src Port: {udp.sport}, Dst Port: {udp.dport}",
+            "fields": {
+                "Source Port": str(udp.sport),
+                "Destination Port": str(udp.dport),
+                "Length": f"{udp.len} bytes",
+                "Checksum": f"0x{int(udp.chksum):04x}" if udp.chksum is not None else "N/A",
+                "UDP Payload Length": f"{len(udp_payload)} bytes",
+            },
+        })
+
+    # ---- Layer 7: DNS --------------------------------------------------
+    if pkt.haslayer(DNS):
+        dns = pkt[DNS]
+        is_resp = bool(dns.qr)
+        questions = []
+        for i in range(dns.qdcount or 0):
+            try:
+                q = dns.qd[i]
+                qname = q.qname.decode("utf-8", "replace").rstrip(".")
+                qtype = DNS_QTYPES.get(int(q.qtype), str(q.qtype))
+                questions.append(f"{qname} (type {qtype})")
+            except Exception:
+                break
+        answers = []
+        for i in range(dns.ancount or 0):
+            try:
+                rr = dns.an[i]
+                rrname = rr.rrname.decode("utf-8", "replace").rstrip(".")
+                rtype = DNS_QTYPES.get(int(rr.type), str(rr.type))
+                answers.append(f"{rrname} → {rr.rdata} (type {rtype}, TTL={rr.ttl})")
+            except Exception:
+                break
+        layers.append({
+            "name": f"Domain Name System ({'Response' if is_resp else 'Query'})",
+            "fields": {
+                "Transaction ID": f"0x{int(dns.id or 0):04x}",
+                "Message Type (QR)": "Response (1)" if is_resp else "Query (0)",
+                "Opcode": str(dns.opcode),
+                "Authoritative (AA)": str(bool(dns.aa)),
+                "Truncated (TC)": str(bool(dns.tc)),
+                "Recursion Desired (RD)": str(bool(dns.rd)),
+                "Recursion Available (RA)": str(bool(dns.ra)),
+                "Reply Code (RCODE)": DNS_RCODES.get(int(dns.rcode or 0), str(dns.rcode)),
+                "Questions Count": str(dns.qdcount),
+                "Answers Count": str(dns.ancount),
+                "Questions": "; ".join(questions) or "None",
+                "Answers": "; ".join(answers) or "None",
+            },
+        })
+
+    # ---- Layer 7: TLS --------------------------------------------------
+    if tcp is not None and _looks_like_tls(tcp_payload):
+        tls_records = describe_tls_payload(tcp_payload)
+        if tls_records:
+            tls_fields = {}
+            for idx, rec in enumerate(tls_records, start=1):
+                tls_fields[f"Record #{idx}"] = rec["summary"]
+            sni = _parse_sni(tcp_payload)
+            if sni:
+                tls_fields["Server Name Indication (SNI)"] = sni
+            layers.append({
+                "name": f"Transport Layer Security ({tls_records[0]['summary']})",
+                "fields": tls_fields,
+            })
+
+    return {
+        "frame": frame_no,
+        "frame_info": frame_info,
+        "layers": layers,
+        "raw_bytes": bytes(pkt),
+        "payload_bytes": app_payload,
+        "http_info": None,    # enriched in _build_transactions() if this frame belongs to HTTP
+    }
+
+
 def _track_tcp_packet(record: dict, tcp, payload: bytes, streams: dict[int, TcpStream],
                       stream_by_key: dict[frozenset, int]) -> TcpStream:
     """
@@ -280,9 +684,17 @@ def _track_tcp_packet(record: dict, tcp, payload: bytes, streams: dict[int, TcpS
     stream.total_bytes += record["length"]
     stream.end_time = t
     record["stream"] = stream.stream_id
+
+    is_client = (src, sport) == stream.client
+    seq_num = int(tcp.seq)
+    if is_client and stream.client_isn is None:
+        stream.client_isn = seq_num
+    elif not is_client and stream.server_isn is None:
+        stream.server_isn = seq_num
+
     if payload:
-        direction = "c2s" if (src, sport) == stream.client else "s2c"
-        stream.segments[direction].append(Segment(int(tcp.seq), payload, frame_no, t))
+        direction = "c2s" if is_client else "s2c"
+        stream.segments[direction].append(Segment(seq_num, payload, frame_no, t))
     return stream
 
 
@@ -415,15 +827,33 @@ def _decode_chunked(data: bytes, pos: int) -> tuple[bytes, int]:
 
 
 def decode_body(msg: HttpMessage) -> bytes:
-    """Undo Content-Encoding (gzip / deflate) so the body is readable."""
+    """Undo Content-Encoding (gzip / deflate / br) so the body is readable."""
     encoding = msg.headers.get("content-encoding", "").lower()
-    try:
-        if "gzip" in encoding:
+    if not encoding or not msg.body:
+        return msg.body
+    if "gzip" in encoding or "x-gzip" in encoding:
+        try:
             return gzip.decompress(msg.body)
-        if "deflate" in encoding:
+        except (OSError, zlib.error, EOFError):
+            # Fallback for truncated gzip streams so available text is still recovered
+            try:
+                return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(msg.body)
+            except zlib.error:
+                pass
+    elif "deflate" in encoding:
+        try:
             return zlib.decompress(msg.body)
-    except (OSError, zlib.error, EOFError):
-        pass                                            # truncated or not really compressed: show as is
+        except zlib.error:
+            try:
+                return zlib.decompress(msg.body, -zlib.MAX_WBITS)
+            except zlib.error:
+                pass
+    elif "br" in encoding:
+        try:
+            import brotli  # optional dependency
+            return brotli.decompress(msg.body)
+        except Exception:
+            pass
     return msg.body
 
 
@@ -468,7 +898,10 @@ def _parse_http_messages(data: bytes, offsets: OffsetMap, expect_request: bool,
     pos = 0
     response_index = 0                  # index of the request this response answers
     while pos < len(data):
-        if not data.startswith(start_token, pos):
+        # RFC 9112 section 2.2: skip any extra CRLF between keep-alive messages
+        while pos < len(data) and data[pos:pos + 2] == b"\r\n":
+            pos += 2
+        if pos >= len(data) or not data.startswith(start_token, pos):
             break                                       # not HTTP (anymore) - stop parsing
         header_end = data.find(HEADER_TERMINATOR, pos)
         if header_end == -1:
@@ -495,11 +928,11 @@ def _parse_http_messages(data: bytes, offsets: OffsetMap, expect_request: bool,
             except ValueError:
                 length = 0
             body_end = min(body_start + length, len(data))   # the capture may end before the body does
+            msg.body = data[body_start:body_end]
         elif expect_request:
             body_end = body_start                       # a request without a length has no body
         else:
             body_end = len(data)                        # response body runs until the connection closes
-        if not msg.body:
             msg.body = data[body_start:body_end]
 
         # ---- which frames carried this message ---------------------------
@@ -519,14 +952,16 @@ def _parse_http_messages(data: bytes, offsets: OffsetMap, expect_request: bool,
     return messages
 
 
-def _build_transactions(streams: dict[int, TcpStream], packets: list[dict]) -> list[HttpTransaction]:
+def _build_transactions(streams: dict[int, TcpStream], packets: list[dict],
+                        packet_details: dict[int, dict]) -> list[HttpTransaction]:
     """
     Reassemble every TCP stream, parse the HTTP messages of both directions
     and pair each request with its response.
 
     HTTP/1.x answers requests in the order they were sent, so within a
     stream the i-th request is matched with the i-th final response.
-    Also labels the request / response frames as HTTP in the packet table.
+    Also labels the request / response frames as HTTP in the packet table
+    and attaches HTTP layer details to each participating packet.
     """
     transactions: list[HttpTransaction] = []
     for stream in streams.values():
@@ -542,11 +977,12 @@ def _build_transactions(streams: dict[int, TcpStream], packets: list[dict]) -> l
 
         for i, request in enumerate(requests):
             response = final_responses[i] if i < len(final_responses) else None
-            transactions.append(HttpTransaction(
+            tx = HttpTransaction(
                 tx_id=0, stream_id=stream.stream_id,
                 client_ip=stream.client[0], client_port=stream.client[1],
                 server_ip=stream.server[0], server_port=stream.server[1],
-                request=request, response=response))
+                request=request, response=response)
+            transactions.append(tx)
             # show the HTTP start line in the packet table, like Wireshark's Info column
             for msg in (request, response):
                 if msg is not None and msg.last_frame:
@@ -557,7 +993,94 @@ def _build_transactions(streams: dict[int, TcpStream], packets: list[dict]) -> l
     transactions.sort(key=lambda tx: tx.request.last_frame)
     for tx_id, tx in enumerate(transactions, start=1):
         tx.tx_id = tx_id
+        _attach_http_to_packet_details(tx, packet_details)
     return transactions
+
+
+def _attach_http_to_packet_details(tx: HttpTransaction, packet_details: dict[int, dict]) -> None:
+    """Attach an HTTP protocol layer to every packet that carried bytes of `tx`."""
+    for role, msg in (("Request", tx.request), ("Response", tx.response)):
+        if msg is None:
+            continue
+        decoded = decode_body(msg)
+        total_segs = len(msg.frames)
+        for seg_idx, frame_no in enumerate(msg.frames, start=1):
+            detail = packet_details.get(frame_no)
+            if detail is None:
+                continue
+            seg_label = f" (Segment {seg_idx} of {total_segs})" if total_segs > 1 else ""
+            fields = {
+                "Transaction ID": f"tx {tx.tx_id} (Stream {tx.stream_id})",
+                "Message Role": f"HTTP {role}{seg_label}",
+                "Start Line": msg.start_line,
+                "HTTP Version": msg.version,
+            }
+            if msg.is_request:
+                fields["Method"] = msg.method
+                fields["Request URI"] = msg.uri
+                fields["Host"] = msg.headers.get("host", "")
+            else:
+                fields["Status Code"] = f"{msg.status_code} {msg.reason}"
+                if tx.response_time is not None:
+                    fields["Response Time"] = f"{tx.response_time * 1000:.2f} ms (from frame {tx.request.last_frame})"
+            if total_segs > 1:
+                fields["Reassembled Frames"] = f"{total_segs} segments: {msg.frames} (completed in frame {msg.last_frame})"
+            for h_name, h_val in msg.headers.items():
+                fields[f"Header: {h_name}"] = h_val
+            if decoded:
+                fields["Decoded Body Size"] = f"{len(decoded)} bytes"
+
+            detail["layers"].append({
+                "name": f"Hypertext Transfer Protocol — {msg.start_line}{seg_label}",
+                "fields": fields,
+            })
+            detail["http_info"] = {
+                "tx_id": tx.tx_id,
+                "role": role,
+                "start_line": msg.start_line,
+                "raw_headers": msg.raw_headers,
+                "decoded_body": decoded,
+                "frames": msg.frames,
+                "last_frame": msg.last_frame,
+            }
+
+
+def _enrich_tcp_packet_details(streams: dict[int, TcpStream], packets: list[dict],
+                               packet_details: dict[int, dict]) -> None:
+    """
+    Add relative sequence numbers, retransmission / out-of-order notes, and
+    final frame info to `packet_details` after all packets have been read.
+    """
+    for stream in streams.values():
+        for direction, segs in stream.segments.items():
+            if not segs:
+                continue
+            base = min(s.seq for s in segs)
+            max_end_so_far = 0
+            for seg in segs:
+                rel = (seg.seq - base) % SEQ_MODULO
+                end = rel + len(seg.payload)
+                detail = packet_details.get(seg.frame)
+                tcp_layer = next((ly for ly in (detail["layers"] if detail else [])
+                                  if ly["name"].startswith("Transmission Control Protocol")), None)
+                if tcp_layer is not None:
+                    tcp_layer["fields"]["Sequence Number (relative)"] = f"{rel} (next: {end})"
+                if end <= max_end_so_far:
+                    if tcp_layer is not None:
+                        tcp_layer["fields"]["TCP Analysis Flag"] = "Retransmission (duplicate sequence bytes)"
+                elif rel < max_end_so_far:
+                    if tcp_layer is not None:
+                        tcp_layer["fields"]["TCP Analysis Flag"] = "Out-of-Order / Overlapping Segment"
+                if end > max_end_so_far:
+                    max_end_so_far = end
+
+    for p in packets:
+        detail = packet_details.get(p["frame"])
+        if detail is not None:
+            detail["frame_info"]["Protocol"] = p["protocol"]
+            detail["frame_info"]["Info"] = p["info"]
+            if p["stream"] is not None:
+                detail["frame_info"]["TCP Stream"] = str(p["stream"])
 
 
 # --------------------------------------------------------------------------
@@ -568,19 +1091,26 @@ def analyze_pcap(path: str, file_name: str | None = None) -> CaptureAnalysis:
     """
     Read a PCAP / PCAPNG file and return everything extracted from it.
 
-    Pass 1 walks over the packets once: builds the per-frame table, groups
-    TCP packets into streams and collects TLS SNI and DNS records.
-    Pass 2 reassembles the streams and parses HTTP out of them.
+    Pass 1 walks over the packets once: builds the per-frame table, extracts
+    layer-by-layer packet details, groups TCP packets into streams and collects
+    TLS SNI and DNS records.
+    Pass 2 reassembles the streams, parses HTTP out of them and enriches the
+    packet details with HTTP and TCP sequence analysis.
     """
     packets: list[dict] = []
     streams: dict[int, TcpStream] = {}
     stream_by_key: dict[frozenset, int] = {}       # {endpoint pair} -> id of its current stream
     tls_hellos: list[dict] = []
     dns_queries: list[dict] = []
+    packet_details: dict[int, dict] = {}
+    start_time: float | None = None
+    prev_time: float | None = None
 
     with PcapReader(path) as reader:               # PcapReader handles both pcap and pcapng
         for frame_no, pkt in enumerate(reader, start=1):
             record, tcp, payload = _packet_record(frame_no, pkt)
+            if start_time is None:
+                start_time = record["time"]
 
             if tcp is not None and record["src"] is not None:
                 stream = _track_tcp_packet(record, tcp, payload, streams, stream_by_key)
@@ -591,6 +1121,10 @@ def analyze_pcap(path: str, file_name: str | None = None) -> CaptureAnalysis:
                                        "server_port": record["dport"], "sni": sni,
                                        "stream": stream.stream_id})
                     record["info"] = f"TLS ClientHello, SNI={sni}"
+                elif _looks_like_tls(payload):
+                    tls_recs = describe_tls_payload(payload)
+                    if tls_recs:
+                        record["info"] = tls_recs[0]["summary"]
 
             if pkt.haslayer(DNS):
                 dns_record = _parse_dns(pkt, record)
@@ -601,12 +1135,17 @@ def analyze_pcap(path: str, file_name: str | None = None) -> CaptureAnalysis:
 
             if tcp is not None and not record["info"]:   # default info for plain TCP segments
                 record["info"] = f"{record['sport']} → {record['dport']} [{tcp.flags}] len={len(payload)}"
+
+            packet_details[frame_no] = _extract_packet_detail(
+                frame_no, pkt, record, tcp, payload, prev_time, start_time)
+            prev_time = record["time"]
             packets.append(record)
 
-    transactions = _build_transactions(streams, packets)
+    transactions = _build_transactions(streams, packets, packet_details)
+    _enrich_tcp_packet_details(streams, packets, packet_details)
     return CaptureAnalysis(file_name=file_name or path, packets=packets, streams=streams,
                            transactions=transactions, tls_hellos=tls_hellos,
-                           dns_queries=dns_queries)
+                           dns_queries=dns_queries, packet_details=packet_details)
 
 
 # --------------------------------------------------------------------------
@@ -632,6 +1171,10 @@ def transaction_row(tx: HttpTransaction, capture_start: float) -> dict:
         "http_version": req.version,
         "src": f"{tx.client_ip}:{tx.client_port}",
         "dst": f"{tx.server_ip}:{tx.server_port}",
+        "src_ip": tx.client_ip,
+        "src_port": tx.client_port,
+        "dst_ip": tx.server_ip,
+        "dst_port": tx.server_port,
         "status": resp.status_code if resp else None,
         "reason": resp.reason if resp else "",
         "content_type": resp.headers.get("content-type", "") if resp else "",
@@ -642,5 +1185,6 @@ def transaction_row(tx: HttpTransaction, capture_start: float) -> dict:
         "request_time_rel": round(req.last_time - capture_start, 6),
         "response_time_s": round(tx.response_time, 6) if resp else None,
         "response_segments": len(resp.frames) if resp else 0,
+        "response_frames": resp.frames if resp else [],
         "user_agent": req.headers.get("user-agent", ""),
     }

@@ -9,6 +9,9 @@ Run from the project root:
 
 import json
 import unittest
+from unittest.mock import MagicMock, patch
+
+from google.genai import errors as genai_errors
 
 from src.ai_assistant import ask_ai, build_context, evidence_frame, local_answer, verify_evidence
 from src.pcap_analyzer import fmt_time
@@ -86,6 +89,22 @@ class LocalAnswerTest(unittest.TestCase):
         # without a selected stream there is nothing to compute
         self.assertIsNone(local_answer("What happened in the selected stream?", self.analysis))
 
+    def test_form_parameters(self):
+        result = local_answer("What parameters were sent in the form submission (POST)?", self.analysis)
+        self.assertIsNotNone(result)
+        self.assertIn("custname=Ron", result["answer"])
+        self.assertEqual(result["frames"], [21])
+
+    def test_multi_segment_responses(self):
+        result = local_answer("Which HTTP responses were assembled from multiple TCP segments?", self.analysis)
+        self.assertIsNotNone(result)
+        self.assertIn("3 TCP segments", result["answer"])
+
+    def test_tcp_count_with_typo(self):
+        result = local_answer("how many tcp requesrs are there?", self.analysis)
+        self.assertIsNotNone(result)
+        self.assertIn("3 TCP streams", result["answer"])
+
     def test_unknown_question_type(self):
         self.assertIsNone(local_answer("What is the weather today?", self.analysis))
 
@@ -94,6 +113,34 @@ class AskAiTest(unittest.TestCase):
     def test_unknown_provider_returns_error_instead_of_raising(self):
         result = ask_ai("hello", analyze_synthetic_capture(), provider="NoSuchProvider")
         self.assertIn("error", result)
+
+    def test_gemini_fallback_when_model_is_overloaded_503(self):
+        """If gemini-3.5-flash-lite returns 503, ask_ai automatically falls back to the next Gemini model."""
+        fake_reply = MagicMock()
+        fake_reply.text = json.dumps({
+            "answer": "3 TCP streams and 3 HTTP requests.",
+            "evidence": [{"frame": 3, "timestamp": "11:53:20.001", "field": "tcp", "explanation": "SYN"}],
+            "confidence": "high",
+            "uncertainty_note": "",
+        })
+
+        def side_effect(model, contents, config):
+            if model == "gemini-3.5-flash-lite":
+                raise genai_errors.APIError(503, {"error": {"message": "The model is overloaded."}})
+            return fake_reply
+
+        with patch("src.ai_assistant.genai.Client") as mock_client_cls:
+            mock_client_cls.return_value.models.generate_content.side_effect = side_effect
+            result = ask_ai(
+                "how many tcp requesrs are there?",
+                analyze_synthetic_capture(),
+                provider="Google Gemini",
+                api_key="test-key",
+                model="gemini-3.5-flash-lite",
+            )
+        self.assertNotIn("error", result)
+        self.assertIn("gemini-2.5-flash", result["provider"])
+        self.assertIn("overloaded", result.get("model_note", ""))
 
 
 if __name__ == "__main__":
